@@ -27,6 +27,8 @@ export const TraceEditorDrawer: React.FC<TraceEditorDrawerProps> = ({ file, file
   const { state, actions } = useTraceContext();
   const [traceGroups, setTraceGroups] = useState<TraceGroup[]>([]);
   const [parsedFile, setParsedFile] = useState<ParsedTraceFile | null>(null);
+  const [originalContent, setOriginalContent] = useState('');
+  const [originalInvocations, setOriginalInvocations] = useState<Invocation[]>([]);
   const [editMappings, setEditMappings] = useState<SpanEditMapping[]>([]);
   const [loading, setLoading] = useState(true);
   const [dirty, setDirty] = useState(false);
@@ -50,6 +52,7 @@ export const TraceEditorDrawer: React.FC<TraceEditorDrawerProps> = ({ file, file
       readFileAsText(file).then(async (content) => {
         const parsed = parseTraceFileForEditing(content, file.name);
         setParsedFile(parsed);
+        setOriginalContent(content);
 
         const traces = await loadTraces(content);
         const mappings = buildEditMappings(traces);
@@ -60,6 +63,7 @@ export const TraceEditorDrawer: React.FC<TraceEditorDrawerProps> = ({ file, file
           .filter(t => t.invocations.length > 0)
           .map(t => ({ traceId: t.traceId, invocations: t.invocations }));
         setTraceGroups(groups);
+        setOriginalInvocations(groups.flatMap(g => g.invocations));
       }),
     ])
       .then(() => setLoading(false))
@@ -87,7 +91,12 @@ export const TraceEditorDrawer: React.FC<TraceEditorDrawerProps> = ({ file, file
     if (!parsedFile) return;
 
     const allInvocations = traceGroups.flatMap(g => g.invocations);
-    const content = applyEditsAndSerialize(parsedFile, allInvocations, editMappings);
+    const content = applyEditsAndSerialize(
+      parseTraceFileForEditing(originalContent, file.name),
+      allInvocations,
+      editMappings,
+      originalInvocations
+    );
     const newFile = new File([content], file.name, { type: 'application/octet-stream' });
 
     const newFiles = [...state.traceFiles];
@@ -97,7 +106,7 @@ export const TraceEditorDrawer: React.FC<TraceEditorDrawerProps> = ({ file, file
     setDirty(false);
     message.success('Trace file updated');
     onClose();
-  }, [parsedFile, traceGroups, editMappings, file.name, fileIndex, state.traceFiles, actions, onClose]);
+  }, [parsedFile, originalContent, originalInvocations, traceGroups, editMappings, file.name, fileIndex, state.traceFiles, actions, onClose]);
 
   const handleInvocationChange = useCallback((traceIdx: number, invIdx: number, updated: Invocation) => {
     setTraceGroups(prev => {
@@ -115,8 +124,13 @@ export const TraceEditorDrawer: React.FC<TraceEditorDrawerProps> = ({ file, file
   const previewContent = useMemo(() => {
     if (!parsedFile || !dirty) return null;
     const allInvocations = traceGroups.flatMap(g => g.invocations);
-    return applyEditsAndSerialize(parsedFile, allInvocations, editMappings);
-  }, [parsedFile, traceGroups, editMappings, dirty]);
+    return applyEditsAndSerialize(
+      parseTraceFileForEditing(originalContent, parsedFile.fileName),
+      allInvocations,
+      editMappings,
+      originalInvocations
+    );
+  }, [parsedFile, originalContent, originalInvocations, traceGroups, editMappings, dirty]);
 
   const initialContent = useMemo(() => {
     if (!parsedFile) return '';

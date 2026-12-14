@@ -1,7 +1,9 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { css } from '@emotion/react';
 import { Input, Tag } from 'antd';
-import type { Invocation } from '../../lib/types';
+import type { JsonObject } from '@bufbuild/protobuf';
+import type { Invocation, ToolCall, ToolResponse } from '../../lib/types';
+import { responseFor } from '../../lib/trace-patcher';
 
 interface InvocationEditorProps {
   invocation: Invocation;
@@ -33,6 +35,20 @@ export const InvocationEditor: React.FC<InvocationEditorProps> = ({
       parts: [{ text }],
     };
     onChange(updated);
+  };
+
+  const handleToolChange = (index: number, call: ToolCall, response: ToolResponse | undefined) => {
+    const responseIndex = toolResponses.indexOf(responseFor(toolResponses, toolUses, index)!);
+    onChange({
+      ...invocation,
+      intermediateData: {
+        toolUses: toolUses.map((c, i) => (i === index ? call : c)),
+        toolResponses:
+          response && responseIndex >= 0
+            ? toolResponses.map((r, i) => (i === responseIndex ? response : r))
+            : toolResponses,
+      },
+    });
   };
 
   return (
@@ -69,14 +85,121 @@ export const InvocationEditor: React.FC<InvocationEditorProps> = ({
             <Tag color="lime">Tool Trajectory</Tag>
             <span>{toolUses.length} tool call{toolUses.length !== 1 ? 's' : ''}</span>
           </div>
-          <div css={jsonDisplayStyle}>
-            <pre>{JSON.stringify({ toolUses, toolResponses }, null, 2)}</pre>
-          </div>
+          {toolUses.map((call, i) => (
+            <ToolCallEditor
+              key={i}
+              call={call}
+              response={responseFor(toolResponses, toolUses, i)}
+              onChange={(c, r) => handleToolChange(i, c, r)}
+            />
+          ))}
         </div>
       )}
     </div>
   );
 };
+
+interface ToolCallEditorProps {
+  call: ToolCall;
+  response?: ToolResponse;
+  onChange: (call: ToolCall, response: ToolResponse | undefined) => void;
+}
+
+/** One tool call. Arguments and response are edited as JSON text and applied once they parse. */
+const ToolCallEditor: React.FC<ToolCallEditorProps> = ({ call, response, onChange }) => {
+  const [argsText, setArgsText] = useState(() => JSON.stringify(call.args, null, 2));
+  const [responseText, setResponseText] = useState(() => JSON.stringify(response?.response ?? {}, null, 2));
+  const [argsError, setArgsError] = useState(false);
+  const [responseError, setResponseError] = useState(false);
+
+  const parseObject = (text: string): JsonObject | null => {
+    try {
+      const value = JSON.parse(text);
+      return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const handleArgsChange = (text: string) => {
+    setArgsText(text);
+    const args = parseObject(text);
+    setArgsError(args === null);
+    if (args) onChange({ ...call, args }, response);
+  };
+
+  const handleResponseChange = (text: string) => {
+    setResponseText(text);
+    const value = parseObject(text);
+    setResponseError(value === null);
+    if (value && response) onChange(call, { ...response, response: value });
+  };
+
+  return (
+    <div css={toolCallStyle}>
+      <div css={toolRowStyle}>
+        <Input
+          addonBefore="Name"
+          value={call.name}
+          onChange={(e) => onChange({ ...call, name: e.target.value }, response && { ...response, name: e.target.value })}
+        />
+        <Input
+          addonBefore="ID"
+          value={call.id ?? ''}
+          placeholder="none"
+          onChange={(e) => onChange({ ...call, id: e.target.value }, response && { ...response, id: e.target.value })}
+        />
+      </div>
+      <div css={fieldLabelStyle}>Arguments (JSON)</div>
+      <Input.TextArea
+        value={argsText}
+        onChange={(e) => handleArgsChange(e.target.value)}
+        status={argsError ? 'error' : undefined}
+        autoSize={{ minRows: 2, maxRows: 10 }}
+        css={monoStyle}
+      />
+      {response && (
+        <>
+          <div css={fieldLabelStyle}>Response (JSON)</div>
+          <Input.TextArea
+            value={responseText}
+            onChange={(e) => handleResponseChange(e.target.value)}
+            status={responseError ? 'error' : undefined}
+            autoSize={{ minRows: 2, maxRows: 10 }}
+            css={monoStyle}
+          />
+        </>
+      )}
+    </div>
+  );
+};
+
+const toolCallStyle = css`
+  border: 1px solid var(--border-default);
+  border-radius: 4px;
+  padding: 8px;
+  margin-bottom: 8px;
+
+  &:last-child {
+    margin-bottom: 0;
+  }
+`;
+
+const toolRowStyle = css`
+  display: flex;
+  gap: 8px;
+`;
+
+const fieldLabelStyle = css`
+  margin: 8px 0 4px;
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+`;
+
+const monoStyle = css`
+  font-family: monospace;
+  font-size: 0.75rem;
+`;
 
 const containerStyle = css`
   background: var(--bg-primary);
@@ -105,19 +228,4 @@ const labelStyle = css`
   margin-bottom: 8px;
   font-size: 0.75rem;
   color: var(--text-secondary);
-`;
-
-const jsonDisplayStyle = css`
-  background: var(--bg-surface);
-  border: 1px solid var(--border-default);
-  border-radius: 4px;
-  padding: 8px;
-
-  pre {
-    margin: 0;
-    font-size: 0.75rem;
-    font-family: monospace;
-    color: var(--text-secondary);
-    overflow-x: auto;
-  }
 `;

@@ -1,4 +1,13 @@
-import type { Trace, Span, Invocation, ParsedTraceFile, SpanEditMapping, SpanLocationRef } from './types';
+import type {
+  Trace,
+  Span,
+  Invocation,
+  ParsedTraceFile,
+  SpanEditMapping,
+  SpanLocationRef,
+  ToolCall,
+  ToolResponse,
+} from './types';
 import { USER_ROLES, ASSISTANT_ROLES } from './trace-helpers';
 
 interface RawAttr {
@@ -12,6 +21,8 @@ interface RawTag {
 }
 
 interface RawSpan {
+  name?: string;
+  operationName?: string;
   spanId?: string;
   spanID?: string;
   attributes?: RawAttr[];
@@ -31,6 +42,13 @@ interface RawOtlp {
 
 const ADK_REQUEST_KEY = 'gcp.vertex.agent.llm_request';
 const ADK_RESPONSE_KEY = 'gcp.vertex.agent.llm_response';
+const ADK_TOOL_ARGS_KEY = 'gcp.vertex.agent.tool_call_args';
+const ADK_TOOL_RESPONSE_KEY = 'gcp.vertex.agent.tool_response';
+const TOOL_NAME_KEY = 'gen_ai.tool.name';
+const TOOL_CALL_ID_KEY = 'gen_ai.tool.call.id';
+const TOOL_ARGS_KEY = 'gen_ai.tool.call.arguments';
+const TOOL_RESULT_KEY = 'gen_ai.tool.call.result';
+const TOOL_SPAN_PREFIX = 'execute_tool ';
 
 /**
  * Parse a trace file so its message attributes can be patched in place.
@@ -161,11 +179,16 @@ export function buildEditMappings(traces: Trace[]): SpanEditMapping[] {
 export function applyEditsAndSerialize(
   parsedFile: ParsedTraceFile,
   invocations: Invocation[],
-  editMappings: SpanEditMapping[]
+  editMappings: SpanEditMapping[],
+  originalInvocations: Invocation[] = []
 ): string {
   const mappingByInvId = new Map(editMappings.map(m => [m.invocationId, m]));
+  const originalById = new Map(originalInvocations.map(inv => [inv.invocationId, inv]));
 
   for (const inv of invocations) {
+    const original = originalById.get(inv.invocationId);
+    if (original) patchToolCalls(parsedFile, original, inv);
+
     const mapping = mappingByInvId.get(inv.invocationId);
     if (!mapping) continue;
 
@@ -354,6 +377,131 @@ function patchGenAIJsonValue(data: unknown, field: 'user' | 'response', newText:
   }
 
   return JSON.stringify(data);
+}
+
+/**
+ * The response a tool call got: the one with the same id. A call without an id takes the response
+ * with its name in the same order among calls of that name, or the one at its position when every
+ * call has a response.
+ */
+export function responseFor(responses: ToolResponse[], calls: ToolCall[], index: number): ToolResponse | undefined {
+  const call = calls[index];
+  if (call.id) return responses.find(r => r.id === call.id);
+  const nth = calls.slice(0, index).filter(c => !c.id && c.name === call.name).length;
+  const named = responses.filter(r => !r.id && r.name === call.name)[nth];
+  return named ?? (responses.length === calls.length ? responses[index] : undefined);
+}
+
+interface ToolEdit {
+  before: ToolCall;
+  after: ToolCall;
+  responseBefore?: ToolResponse;
+  responseAfter?: ToolResponse;
+}
+
+/**
+ * Write edited tool calls back to every place the backend reads them from: tool spans
+ * (``gen_ai.tool.*`` and ADK's ``tool_call_args`` / ``tool_response``) and the tool call and
+ * tool response parts of model messages (semconv and ADK ``function_call`` / ``function_response``).
+ * A call is found by its original id, or by its original name when it has none.
+ */
+function patchToolCalls(parsedFile: ParsedTraceFile, original: Invocation, edited: Invocation): void {
+  const before = original.intermediateData?.toolUses || [];
+  const after = edited.intermediateData?.toolUses || [];
+  const responsesBefore = original.intermediateData?.toolResponses || [];
+  const responsesAfter = edited.intermediateData?.toolResponses || [];
+
+  const edits: ToolEdit[] = [];
+  before.forEach((call, i) => {
+    const next = after[i];
+    if (!next) return;
+    const responseBefore = responseFor(responsesBefore, before, i);
+    const responseAfter = responseBefore ? responsesAfter[responsesBefore.indexOf(responseBefore)] : undefined;
+    if (JSON.stringify([call, responseBefore]) !== JSON.stringify([next, responseAfter])) {
+      edits.push({ before: call, after: next, responseBefore, responseAfter });
+    }
+  });
+  if (edits.length === 0) return;
+
+  for (const { raw } of parsedFile.spanIndex.values()) {
+    const span = raw as RawSpan;
+    const store = parsedFile.format === 'jaeger' ? jaegerStore(span) : otlpStore(span);
+    for (const edit of edits) {
+      patchToolSpan(span, store, edit);
+      for (const key of [...MESSAGE_KEYS.user, ...MESSAGE_KEYS.response, ADK_REQUEST_KEY, ADK_RESPONSE_KEY]) {
+        const value = store.get(key);
+        if (typeof value !== 'string') continue;
+        const patched = patchJson(value, data => {
+          const unchanged = JSON.stringify(data);
+          const result = JSON.stringify(patchToolParts(data, edit));
+          return result === unchanged ? value : result;
+        });
+        if (patched !== null && patched !== value) store.set(key, patched);
+      }
+    }
+  }
+}
+
+function matchesCall(id: unknown, name: unknown, call: ToolCall): boolean {
+  return call.id && id ? id === call.id : name === call.name;
+}
+
+function patchToolSpan(span: RawSpan, store: AttrStore, { before, after, responseBefore, responseAfter }: ToolEdit): void {
+  const name = store.get(TOOL_NAME_KEY);
+  if (name === undefined || !matchesCall(store.get(TOOL_CALL_ID_KEY), name, before)) return;
+
+  if (after.name !== before.name) {
+    store.set(TOOL_NAME_KEY, after.name);
+    for (const key of ['name', 'operationName'] as const) {
+      if (span[key] === `${TOOL_SPAN_PREFIX}${before.name}`) span[key] = `${TOOL_SPAN_PREFIX}${after.name}`;
+    }
+  }
+  if (after.id !== before.id && after.id !== undefined) store.set(TOOL_CALL_ID_KEY, after.id);
+  if (JSON.stringify(after.args) !== JSON.stringify(before.args)) {
+    for (const key of [TOOL_ARGS_KEY, ADK_TOOL_ARGS_KEY]) {
+      if (typeof store.get(key) === 'string') store.set(key, JSON.stringify(after.args));
+    }
+  }
+  if (responseAfter && JSON.stringify(responseAfter.response) !== JSON.stringify(responseBefore?.response)) {
+    for (const key of [TOOL_RESULT_KEY, ADK_TOOL_RESPONSE_KEY]) {
+      if (typeof store.get(key) === 'string') store.set(key, JSON.stringify(responseAfter.response));
+    }
+  }
+}
+
+/** Patch tool call and tool response parts anywhere in a message document. */
+function patchToolParts(data: unknown, edit: ToolEdit): unknown {
+  if (Array.isArray(data)) return data.map(item => patchToolParts(item, edit));
+  if (!isRecord(data)) return data;
+  const { before, after, responseAfter } = edit;
+  const out: JsonRecord = {};
+  for (const [key, value] of Object.entries(data)) out[key] = patchToolParts(value, edit);
+
+  const newId = after.id !== before.id ? after.id : undefined;
+  if (out.type === 'tool_call' && matchesCall(out.id, out.name, before)) {
+    out.name = after.name;
+    if (newId !== undefined) out.id = newId;
+    out.arguments = typeof out.arguments === 'string' ? JSON.stringify(after.args) : after.args;
+  }
+  if (out.type === 'tool_call_response' && matchesCall(out.id, out.name ?? before.name, before)) {
+    if (newId !== undefined) out.id = newId;
+    if (out.name !== undefined) out.name = after.name;
+    if (responseAfter) {
+      out.response = typeof out.response === 'string' ? JSON.stringify(responseAfter.response) : responseAfter.response;
+    }
+  }
+  if (isRecord(out.function_call) && matchesCall(out.function_call.id, out.function_call.name, before)) {
+    out.function_call = { ...out.function_call, name: after.name, args: after.args, ...(newId !== undefined && { id: newId }) };
+  }
+  if (isRecord(out.function_response) && matchesCall(out.function_response.id, out.function_response.name, before)) {
+    out.function_response = {
+      ...out.function_response,
+      name: after.name,
+      ...(newId !== undefined && { id: newId }),
+      ...(responseAfter && { response: responseAfter.response }),
+    };
+  }
+  return out;
 }
 
 function serialize(parsedFile: ParsedTraceFile): string {
